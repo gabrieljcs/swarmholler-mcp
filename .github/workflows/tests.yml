@@ -1,0 +1,75 @@
+name: tests
+
+# Run on every push and pull request.  No repository secrets are used and the
+# only network access is pip installing the optional MCP requirements/package.
+# CI has no aria2c, no built catalogs/indexes, and no SMTP configuration, so
+# tests that need those tools or indexes skip or use local fixtures.  All HTTP
+# transport tests talk to a temporary uvicorn server on 127.0.0.1 only.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Matches the README/MCP.md instructions: the bare interpreter runs the
+      # stdlib-only suite.  Tests that need mcp/starlette/uvicorn skip cleanly,
+      # which is what a user without requirements-mcp.txt gets.
+      - name: System Python unittest (stdlib-only suite)
+        run: python -m unittest -q
+
+      - name: Create virtualenv and install requirements-mcp.txt
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements-mcp.txt
+
+      # This adds the MCP stdio tests, the Streamable HTTP transport tests, and
+      # the packaging metadata checks.
+      - name: Virtualenv unittest (adds MCP stdio and HTTP tests)
+        run: .venv/bin/python -m unittest -q
+
+  package:
+    name: Packaging smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      # Verify pyproject.toml builds, installs with the optional extra, and
+      # exposes both console entry points.  This is packaging only; the test
+      # suite above is the functional check.
+      - name: Install editable package with the mcp extra
+        run: |
+          python -m venv .venv-install
+          .venv-install/bin/python -m pip install --upgrade pip
+          .venv-install/bin/python -m pip install -e ".[mcp]"
+          .venv-install/bin/python -c "import importlib.metadata as m; print('swarmholler', m.version('swarmholler')); eps = {e.name: e.value for e in m.entry_points(group='console_scripts')}; assert eps['swarmholler-mcp'] == 'mcp_server:main', eps; assert eps['swarmholler-http'] == 'mcp_http:main', eps; print(eps['swarmholler-mcp'], eps['swarmholler-http'])"
+          .venv-install/bin/swarmholler-http --help > /dev/null

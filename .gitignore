@@ -15,5 +15,9 @@ gutenberg.sha256
 
 downloads/
 .swarmholler-*/
+.swarmholler/
 aa-index/
 .venv-bundle/
+build/
+dist/
+*.egg-info/

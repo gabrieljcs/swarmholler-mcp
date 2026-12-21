@@ -20,6 +20,7 @@ from contextlib import closing
 from pathlib import Path
 
 from catalog_query import match_expression
+from identifiers import isbn_forms, isbn_forms_in
 
 try:
     from orjson import loads
@@ -28,10 +29,19 @@ except ImportError:
 
 
 DB = Path(__file__).resolve().with_name("native_aa.db")
+ISBN_TABLE = """
+CREATE TABLE IF NOT EXISTS isbns(isbn TEXT NOT NULL, item INTEGER NOT NULL,
+ PRIMARY KEY(isbn, item)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS isbn_items ON isbns(item);
+"""
+ISBN_KEY = re.compile(
+    r"^isbns?(?:[_\-\s]?(?:10|13|best|all|list|values))*$", re.IGNORECASE
+)
 SCHEMA = """
 CREATE TABLE shards(sha256 TEXT PRIMARY KEY, name TEXT, records INTEGER);
 CREATE TABLE items(rid BLOB UNIQUE NOT NULL, title TEXT, author TEXT, year TEXT,
  lang TEXT, format TEXT, content_type TEXT, filesize INTEGER, paths TEXT, doi TEXT, scimag_id INTEGER);
+""" + ISBN_TABLE + """
 CREATE TABLE dois(doi TEXT COLLATE NOCASE, item INTEGER, PRIMARY KEY(doi,item)) WITHOUT ROWID;
 CREATE TABLE releases(path TEXT UNIQUE NOT NULL);
 CREATE VIRTUAL TABLE terms USING fts5(title,author,content='items',
@@ -56,6 +66,47 @@ def values(value):
     if not value:
         return []
     return value if isinstance(value, list) else [value]
+
+
+def record_isbns(data):
+    """Return every canonical ISBN form in a unified metadata record.
+
+    Anna's Archive metadata is not uniform. ISBNs commonly live under
+    ``identifiers_unified`` as ``isbn``, ``isbn13``, ``isbn10``, ``isbn_13``
+    or ``isbn_10`` (list or scalar), and may also appear in top-level fields
+    such as ``isbn_best``. Walk the mapping for ISBN-named keys, flatten
+    lists/dicts, and normalize every value with ``identifiers.isbn_forms_in``
+    so both ISBN-10 and ISBN-13 forms are kept and invalid values are skipped.
+    """
+    found = {}
+
+    def collect(value):
+        if isinstance(value, str):
+            found.update(dict.fromkeys(isbn_forms_in(value)))
+        elif isinstance(value, (list, tuple, set)):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+
+    def walk(value, depth=0):
+        if depth > 8:
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(key, str) and ISBN_KEY.fullmatch(key):
+                    collect(item)
+                elif isinstance(item, (dict, list, tuple)):
+                    walk(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, (dict, list, tuple)):
+                    walk(item, depth + 1)
+
+    if isinstance(data, dict):
+        walk(data)
+    return tuple(found)
 
 
 def release_paths(src, data):
@@ -130,7 +181,7 @@ def source_links(src, rid):
 
 
 def record_key(key):
-    if re.fullmatch(r"(?:md5:)?[a-f0-9]{32}", key, re.I):
+    if re.fullmatch(r"(?:md5:)?[a-f0-9]{32}", key, re.IGNORECASE):
         return bytes.fromhex(key[-32:])
     if key.lower().startswith("doi:"):
         return key.lower()
@@ -142,6 +193,8 @@ def ingest(db, path):
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     if db.execute("SELECT 1 FROM shards WHERE sha256=?", (digest,)).fetchone():
         return 0
+    # Older shards predate the ISBN table; create it before adding new rows.
+    db.executescript(ISBN_TABLE)
     releases = {
         name: key for key, name in db.execute("SELECT rowid,path FROM releases")
     }
@@ -191,6 +244,7 @@ def ingest(db, path):
             dois = values((data.get("identifiers_unified") or {}).get("doi"))
             if key.lower().startswith("doi:"):
                 dois = [key[4:], *dois]
+            isbns = record_isbns(data)
             entry = db.execute(
                 """INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rid) DO NOTHING""",
                 (
@@ -210,6 +264,23 @@ def ingest(db, path):
                 ),
             )
             if not entry.rowcount:
+                # A reimport after the schema gained ISBN support must be able
+                # to enrich the existing item instead of silently skipping it.
+                existing = db.execute(
+                    "SELECT rowid FROM items WHERE rid=?", (rid,)
+                ).fetchone()
+                if existing:
+                    item = existing[0]
+                    for doi in dois:
+                        db.execute(
+                            "INSERT OR IGNORE INTO dois VALUES(?,?)",
+                            (doi.strip().lower(), item),
+                        )
+                    for isbn in isbns:
+                        db.execute(
+                            "INSERT OR IGNORE INTO isbns VALUES(?,?)",
+                            (isbn, item),
+                        )
                 continue
             item = entry.lastrowid
             db.execute(
@@ -220,6 +291,11 @@ def ingest(db, path):
                 db.execute(
                     "INSERT OR IGNORE INTO dois VALUES(?,?)",
                     (doi.strip().lower(), item),
+                )
+            for isbn in isbns:
+                db.execute(
+                    "INSERT OR IGNORE INTO isbns VALUES(?,?)",
+                    (isbn, item),
                 )
             count += 1
             if count % 100000 == 0:
@@ -270,7 +346,16 @@ def add(path):
         return count
 
 
-def hit(db, row):
+def _table_exists(db, name):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def hit(db, row, has_isbns=None):
     rid = row["rid"]
     md5 = rid.hex() if isinstance(rid, bytes) else ""
     if md5:
@@ -289,6 +374,16 @@ def hit(db, row):
                 **(other[0] if other else {}),
             )
         )
+    if has_isbns is None:
+        has_isbns = _table_exists(db, "isbns")
+    isbns = []
+    if has_isbns:
+        isbns = [
+            value
+            for (value,) in db.execute(
+                "SELECT isbn FROM isbns WHERE item=? ORDER BY isbn", (row["rowid"],)
+            )
+        ]
     return {
         **{
             k: row[k] or ""
@@ -306,6 +401,7 @@ def hit(db, row):
         "record_id": rid,
         "md5": md5,
         "doi": row["doi"] or "",
+        "isbns": isbns,
         "torrent_paths": paths,
         "scimag_id": row["scimag_id"],
     }
@@ -325,12 +421,16 @@ def _query(path, q, title, author, offset, limit):
     term = q.strip()
     clauses = []
     params = []
-    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:)", "", term, flags=re.I)
+    isbn_query = ()
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:)", "", term, flags=re.IGNORECASE)
     if re.fullmatch(r"10\.\d{4,9}/\S+", doi):
         clauses.append("items.rowid IN (SELECT item FROM dois WHERE doi=?)")
         params.append(doi.lower())
         term = ""
-    elif re.fullmatch(r"(?:md5:)?[a-f0-9]{32}|[a-z0-9_]+:\S+", term, re.I):
+    elif forms := isbn_forms(term):
+        isbn_query = forms
+        term = ""
+    elif re.fullmatch(r"(?:md5:)?[a-f0-9]{32}|[a-z0-9_]+:\S+", term, re.IGNORECASE):
         clauses.append("rid=?")
         params.append(record_key(term))
         term = ""
@@ -339,20 +439,35 @@ def _query(path, q, title, author, offset, limit):
         clauses.append(
             "items.rowid IN (SELECT rowid FROM terms WHERE terms MATCH ? LIMIT ? OFFSET ?)"
         )
-        if len(clauses) > 1:
+        if len(clauses) > 1 or isbn_query:
             params.extend([expression, -1, 0])
         else:
             params.extend([expression, limit, offset])
             offset = 0
-    if not clauses:
+    if not clauses and not isbn_query:
         return []
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        has_isbns = _table_exists(db, "isbns")
+        if isbn_query:
+            # A shard built before the isbns table existed simply has no ISBN
+            # matches: return [] instead of raising "no such table" or sending
+            # an ISBN through full-text search.
+            if not has_isbns:
+                return []
+            placeholders = ",".join("?" * len(isbn_query))
+            clauses.append(
+                "items.rowid IN (SELECT item FROM isbns "
+                f"WHERE isbn IN ({placeholders}))"
+            )
+            params.extend(isbn_query)
         rows = db.execute(
-            "SELECT * FROM items WHERE " + " AND ".join(clauses) + " LIMIT ? OFFSET ?",
+            "SELECT items.*, items.rowid AS rowid FROM items WHERE "
+            + " AND ".join(clauses)
+            + " LIMIT ? OFFSET ?",
             [*params, limit, offset],
         )
-        return [hit(db, row) for row in rows]
+        return [hit(db, row, has_isbns=has_isbns) for row in rows]
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from zipfile import BadZipFile, ZipFile
 
 import archive_map
 import gather_manifests
+import job_control
 import retrieval
 import scimag
 from manifests import verify
@@ -35,6 +36,7 @@ def select(path, btih, zip_name):
 def _member(zf, digest):
     # Scan untrusted member bytes without ever using their names as filesystem paths.
     for info in zf.infolist():
+        job_control.check_cancelled()
         if info.is_dir():
             continue
         with zf.open(info) as data:
@@ -43,6 +45,7 @@ def _member(zf, digest):
                 continue
             md5 = hashlib.md5(head)
             while block := data.read(1024 * 1024):
+                job_control.check_cancelled()
                 md5.update(block)
             if md5.hexdigest() == digest:
                 return info
@@ -57,12 +60,15 @@ def _publish(archive, target, digest):
             if shutil.disk_usage(target.parent).free < info.file_size + RESERVE:
                 raise OSError("Insufficient disk space for PDF")
             with zf.open(info) as data, payload.open("xb") as out:
-                shutil.copyfileobj(data, out, length=1024 * 1024)
+                while block := data.read(1024 * 1024):
+                    job_control.check_cancelled()
+                    out.write(block)
     except (BadZipFile, RuntimeError, NotImplementedError) as exc:
         raise ValueError("Unreadable scimag ZIP") from exc
     with payload.open("rb") as f:
         if hashlib.file_digest(f, "md5").hexdigest() != digest:
             raise ValueError("Extracted PDF hash mismatch")
+    job_control.check_cancelled()
     payload.chmod(0o600)
     os.link(payload, target)
     return target
@@ -83,6 +89,7 @@ def _manifest(hit):
 
 
 def download(doi, folder, timeout=600):
+    job_control.check_cancelled()
     hits = [h for h in scimag.lookup(doi) if re.fullmatch("[a-f0-9]{32}", h["md5"])]
     if len(hits) != 1:
         raise ValueError("No unique scimag record with a known MD5")
@@ -92,13 +99,16 @@ def download(doi, folder, timeout=600):
         raise FileExistsError(target)
     if timeout <= 0:
         raise ValueError("Timeout must be positive")
+    job_control.check_cancelled()
     path, btih = _manifest(hit)
+    job_control.check_cancelled()
     idx, size = select(path, btih, hit["zip_name"])
     target.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(target.parent).free < size + RESERVE:
         raise OSError("Insufficient disk space for scimag ZIP")
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".swarmholler-") as tmp:
         archive = retrieval.transfer(path, idx, Path(tmp).resolve(), timeout)
+        job_control.check_cancelled()
         if (
             archive.is_symlink()
             or not archive.is_file()

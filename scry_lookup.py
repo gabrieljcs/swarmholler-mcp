@@ -9,13 +9,29 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 
+class ScryError(ValueError):
+    """A user-safe Scry lookup failure."""
+
+
+class ScryNotConfigured(ScryError):
+    """No SCRY_API_KEY or ~/.scry-key is available."""
+
+
+class ScryRejected(ScryError):
+    """The Scry account or query was rejected."""
+
+
+class ScryResponseError(ScryError):
+    """Scry returned a response we could not understand."""
+
+
 def scry_sql(sql, max_seconds):
     key = os.environ.get("SCRY_API_KEY", "").strip()
     path = Path.home() / ".scry-key"
     if not key and path.is_file():
         key = path.read_text().strip()
     if not key:
-        raise SystemExit("Set SCRY_API_KEY for online lookup.")
+        raise ScryNotConfigured("Set SCRY_API_KEY for online lookup.")
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -36,16 +52,25 @@ def scry_sql(sql, max_seconds):
     )
     with urllib.request.urlopen(req, timeout=30) as response:
         raw = response.read().decode()
-    if not raw.lstrip().startswith("{"):
-        raw = next(
-            line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
-        )
-    obj = json.loads(raw)
-    if "error" in obj or obj["result"].get("isError"):
-        raise SystemExit(
-            "Scry rejected the query. Check your account and search terms."
-        )
-    return obj["result"]["content"][0]["text"]
+    try:
+        if not raw.lstrip().startswith("{"):
+            raw = next(
+                line[5:].strip()
+                for line in raw.splitlines()
+                if line.startswith("data:")
+            )
+        obj = json.loads(raw)
+        if "error" in obj or obj["result"].get("isError"):
+            raise ScryRejected(
+                "Scry rejected the query. Check your account and search terms."
+            )
+        return obj["result"]["content"][0]["text"]
+    except ScryError:
+        raise
+    except (StopIteration, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ScryResponseError(
+            "Scry returned an unexpected response. Try again later."
+        ) from exc
 
 
 FAMILIES = ("files", "journals", "metadata")

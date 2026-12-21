@@ -4,6 +4,10 @@ Swarmholler is a local search engine for books and papers. It builds SQLite inde
 
 When you pick a file, Swarmholler can look up which torrent contains it, fetch the pieces it needs, and check the result against the catalog hash. For papers with a DOI, it can also look for an open-access PDF via OpenAlex.
 
+## Use it from an agent
+
+Swarmholler includes a local stdio [MCP](https://modelcontextprotocol.io/) server, plus an optional authenticated HTTP transport. Connect an agent and ask it for a book by name or ISBN, or for a paper by title, DOI, arXiv ID, or IACR ePrint ID; it can resolve the request, start a resumable or cancellable verified download, and email the finished file to your Kindle through your own SMTP account. See [MCP.md](MCP.md) for setup, client configuration, tool behaviour, Kindle email steps, HTTP deployment, and the roadmap.
+
 ## Try it
 
 On macOS or Linux you’ll need Python 3.11+ with SQLite FTS5 and curl. You can fetch an open-access paper before building any indexes.

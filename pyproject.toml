@@ -1,0 +1,104 @@
+# Packaging metadata for Swarmholler.
+#
+# The base install is standard-library only.  The MCP server needs the optional
+# `mcp` extra (the same pins as requirements-mcp.txt):
+#
+#     python -m pip install -e .            # base: legacy search/CLI modules
+#     python -m pip install -e ".[mcp]"     # adds the MCP stdio and HTTP entry points
+#
+# Flat modules live at the repository root, so they are listed explicitly in
+# py-modules.  Keep that list in sync when adding a new non-test module.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swarmholler"
+version = "0.2.0"
+description = "Local-first catalog search, verified downloads, and an MCP server for books and papers."
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["books", "papers", "mcp", "bittorrent", "catalog", "search"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Utilities",
+]
+# Base install stays standard-library only; optional features stay opt-in.
+dependencies = []
+
+[project.optional-dependencies]
+# Must match requirements-mcp.txt.
+mcp = ["mcp==2.4.0"]
+
+[project.scripts]
+swarmholler-mcp = "mcp_server:main"
+swarmholler-http = "mcp_http:main"
+
+[project.urls]
+Repository = "https://github.com/emberian/swarmholler"
+
+[tool.setuptools]
+py-modules = [
+    "aa_dois",
+    "aa_sync",
+    "actions",
+    "agent_service",
+    "archive_map",
+    "arxiv_index",
+    "book_search",
+    "build",
+    "catalog_query",
+    "crossref",
+    "discovery_cache",
+    "download_jobs",
+    "federation",
+    "fetch",
+    "gather_manifests",
+    "identifiers",
+    "import_bundle",
+    "inventory",
+    "isbn_lookup",
+    "job_control",
+    "kindle",
+    "kindle_convert",
+    "libgen",
+    "manifests",
+    "map_torrents",
+    "mcp_http",
+    "mcp_server",
+    "mirror_manifests",
+    "native_aa",
+    "open_papers",
+    "paper_search",
+    "papers",
+    "releases",
+    "retrieval",
+    "scimag",
+    "scimag_fetch",
+    "scry_lookup",
+    "zlib3",
+]
+include-package-data = false
+
+# Flat modules have no package directory, so docs, the skill, the web index,
+# and the source manifests are installed as data files under share/swarmholler.
+[tool.setuptools.data-files]
+"share/swarmholler" = [
+    "README.md",
+    "GUIDE.md",
+    "MCP.md",
+    "index.html",
+    "arxiv_source.json",
+    "zlib3_source.json",
+    "source.json",
+]
+"share/swarmholler/skills/swarmholler" = ["skills/swarmholler/SKILL.md"]

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import job_control
 from manifests import verify
 
 
@@ -92,6 +93,7 @@ def destination(hit, folder):
 
 
 def transfer(path, index, stage, timeout, local=False):
+    job_control.check_cancelled()
     stage = stage.resolve()
     payload = stage / "book"
     options = (
@@ -105,52 +107,73 @@ def transfer(path, index, stage, timeout, local=False):
         if local
         else ["--enable-dht=true"]
     )
-    subprocess.run(
-        [
-            "aria2c",
-            "--no-conf",
-            "--file-allocation=none",
-            "--seed-time=0",
-            "--allow-overwrite=false",
-            "--auto-file-renaming=false",
-            "--bt-enable-lpd=false",
-            "--follow-torrent=false",
-            "--follow-metalink=false",
-            "--enable-mmap=false",
-            "--summary-interval=15",
-            f"--dir={stage}",
-            f"--select-file={index}",
-            f"--index-out={index}=book",
-            *options,
-            str(path.resolve()),
-        ],
-        check=True,
-        timeout=timeout,
-    )
+    command = [
+        "aria2c",
+        "--no-conf",
+        "--file-allocation=none",
+        "--seed-time=0",
+        "--allow-overwrite=false",
+        "--auto-file-renaming=false",
+        "--bt-enable-lpd=false",
+        "--follow-torrent=false",
+        "--follow-metalink=false",
+        "--enable-mmap=false",
+        "--summary-interval=15",
+        f"--dir={stage}",
+        f"--select-file={index}",
+        f"--index-out={index}=book",
+        *options,
+        str(path.resolve()),
+    ]
+    if job_control.cancellation_event() is None:
+        # Outside a job keep the exact historical subprocess.run path (tests
+        # patch it and synchronous CLI use needs no cancellation plumbing).
+        subprocess.run(command, check=True, timeout=timeout)
+    else:
+        job_control.run_cancellable(command, check=True, timeout=timeout)
+    job_control.check_cancelled()
     return payload
 
 
 def download(path, hit, folder, timeout=600, *, local=False):
+    job_control.check_cancelled()
     target = destination(hit, folder)
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Already exists: {target}")
     index, size = select(path, hit)
+    job_control.check_cancelled()
     folder.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(folder).free < size + 512 * 1024**2:
         raise OSError("Insufficient space for this file and 512 MiB of headroom")
     with tempfile.TemporaryDirectory(dir=folder, prefix=".swarmholler-") as tmp:
         stage = Path(tmp).resolve()
+        job_control.check_cancelled()
         payload = transfer(path, index, stage, timeout, local)
+        job_control.check_cancelled()
         if (
             payload.is_symlink()
             or not payload.is_file()
             or payload.stat().st_size != size
         ):
             raise ValueError("Selected file missing or wrong size")
+        digest = hashlib.md5()
         with payload.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "md5").hexdigest()
-        if digest != hit["md5"]:
+            while block := stream.read(1024 * 1024):
+                job_control.check_cancelled()
+                digest.update(block)
+        if digest.hexdigest() != hit["md5"]:
             raise ValueError("Catalog MD5 mismatch. Download discarded.")
         payload.chmod(0o600)
+        job_control.check_cancelled()
         os.link(payload, target)
+        if job_control.is_cancelled():
+            # A cancel that raced with publishing must not leave a verified
+            # file behind while the job is recorded as cancelled.
+            target.unlink(missing_ok=True)
+            job_control.check_cancelled()
+    try:
+        job_control.check_cancelled()
+    except job_control.JobCancelled:
+        target.unlink(missing_ok=True)
+        raise
     return target

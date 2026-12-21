@@ -109,6 +109,25 @@ Use the browser’s save buttons or supply exact IDs from JSON results. Use file
 
 The default BitTorrent payload timeout is 600 seconds. Change it with --timeout. Incomplete book transfers are discarded and existing output files are preserved. MD5 checks consistency with catalog records. It does not establish authorship or file safety.
 
+## Use it from an agent
+
+Install the MCP dependency and connect a stdio client to the server:
+
+```sh
+.venv/bin/python -m pip install -r requirements-mcp.txt
+.venv/bin/python swarmholler --mcp
+```
+
+`.venv/bin/python swarmholler --mcp` speaks MCP over stdin/stdout; it is not meant to be run interactively. Configure your client with the virtualenv Python and `swarmholler --mcp` as shown in [MCP.md](MCP.md). The server exposes book/paper search, automatic or chosen downloads, job polling, and optional Send-to-Kindle email delivery. Local search is offline; `online=true` on book search sends queries to Scry, and paper discovery uses OpenAlex (set `online=false` for local-only).
+
+v0.2 adds resumable/cancellable jobs with progress, ISBN indexes, OpenAlex/Crossref discovery caching, Calibre-assisted Kindle email conversion, and an optional bearer-token HTTP transport (`mcp_http.py`; see [MCP.md](MCP.md)). To speed up ISBN lookup on an existing zlib3 database without reimporting it, run:
+
+```sh
+python3 zlib3.py isbn-index
+```
+
+New zlib3 builds and native shards index ISBNs automatically. Old native shards did not retain raw ISBNs, so reimport from source data that includes ISBN metadata if you need ISBN search there; a reimport now also backfills ISBNs for existing records. Kindle delivery is email via your own SMTP account; [MCP.md](MCP.md#kindle-delivery) has the Amazon approved-sender steps and configuration.
+
 ## Tests
 
 Run `python3 -m unittest` from the checkout. The local swarm test uses a temporary tracker and an original three-file fixture on loopback. Some tests require aria2c or an installed book catalog.

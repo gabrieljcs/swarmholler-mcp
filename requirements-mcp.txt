@@ -1,0 +1,4 @@
+# Local stdio MCP server dependency. Python 3.11+.
+# The rest of Swarmholler is standard-library-first; existing CLI/UI commands
+# do not import this package.
+mcp==2.4.0

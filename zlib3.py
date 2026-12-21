@@ -13,14 +13,22 @@ from contextlib import closing
 from pathlib import Path
 
 from catalog_query import match_expression
+from identifiers import isbn_forms
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "zlib3.db"
 BASE = "https://huggingface.co/datasets/P1ayer-1/annas-zlib3-index/resolve"
+ISBN_SCHEMA = """
+create table if not exists isbns(
+  isbn text not null,
+  zlibrary_id integer not null,
+  primary key(isbn, zlibrary_id)
+) without rowid;
+"""
 CREATE = """
 create table books(zlibrary_id integer, aacid text, title text, author text, year text, lang text, format text, md5_reported text, filesize_reported integer, isbns text, date_added text);
-"""
-INDEX = """
+""" + ISBN_SCHEMA
+INDEX = ISBN_SCHEMA + """
 create index numeric_ids on books(zlibrary_id);
 create index reported on books(md5_reported);
 create index record_ids on books(aacid);
@@ -89,6 +97,9 @@ def build():
             if db.total_changes != 2630955:
                 raise ValueError("Unexpected record count")
             db.executescript(INDEX)
+            with db:
+                count = _populate_isbn_index(db)
+            print("Indexed", count, "ISBN rows", flush=True)
         target.rename(DB)
 
 
@@ -149,7 +160,10 @@ def map_files(source, inventory):
         raise ValueError("Missing zlib3_files release names")
     with tempfile.TemporaryDirectory(dir=DB.parent) as tmp:
         work = Path(tmp) / target.name
-        with closing(sqlite3.connect(work)) as db:
+        # ATTACH needs URI filename parsing on Python 3.11 (older sqlite3
+        # bindings only honor ``file:`` URIs when the connection is opened
+        # with uri=True).
+        with closing(sqlite3.connect(work, uri=True)) as db:
             db.execute(
                 "attach database ? as catalog", (DB.as_uri() + "?mode=ro&immutable=1",)
             )
@@ -183,11 +197,94 @@ def map_files(source, inventory):
         work.rename(target)
 
 
+def _isbn_condition(forms):
+    """SQL predicate matching any canonical ISBN form in a JSON isbns array."""
+    placeholders = ",".join("?" * len(forms))
+    return (
+        "exists (select 1 from json_each("
+        "case when json_valid(books.isbns) then books.isbns else '[]' end"
+        ") as isbn where replace(replace(upper(isbn.value), '-', ''), ' ', '') "
+        f"in ({placeholders}))"
+    )
+
+
+def _book_isbns(value):
+    """Return distinct canonical ISBN forms from one ``books.isbns`` JSON value."""
+    try:
+        raw = (
+            json.loads(value)
+            if isinstance(value, (str, bytes, bytearray))
+            else value
+        )
+    except (TypeError, ValueError):
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return ()
+    forms = {}
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        for form in isbn_forms(item):
+            forms[form] = None
+    return tuple(forms)
+
+
+def _populate_isbn_index(db):
+    """Replace ``isbns`` from ``books.isbns``; return the indexed row count."""
+    db.execute(ISBN_SCHEMA)
+    db.execute("delete from isbns")
+    pending = []
+    for zlibrary_id, value in db.execute(
+        "select zlibrary_id, isbns from books order by rowid"
+    ):
+        for form in _book_isbns(value):
+            pending.append((form, zlibrary_id))
+        if len(pending) >= 50000:
+            db.executemany("insert or ignore into isbns values(?, ?)", pending)
+            pending.clear()
+    if pending:
+        db.executemany("insert or ignore into isbns values(?, ?)", pending)
+    return db.execute("select count(*) from isbns").fetchone()[0]
+
+
+def build_isbn_index(db_path=None):
+    """Create or rebuild the ISBN lookup table in an existing zlib3 database.
+
+    ``db_path`` defaults to the module database (``zlib3.db``). Existing rows
+    are replaced from ``books.isbns`` in place, so this is safe to rerun and
+    needs no reimport. Returns the number of ``(isbn, zlibrary_id)`` rows in
+    the index after the rebuild. Raises ``FileNotFoundError`` for a missing
+    database and ``ValueError`` when the file is not a zlib3 database.
+    """
+    target = Path(db_path) if db_path is not None else DB
+    if not target.is_file():
+        raise FileNotFoundError(f"zlib3 database not found: {target}")
+    with closing(sqlite3.connect(target)) as db:
+        if not db.execute(
+            "select 1 from sqlite_master where type='table' and name='books'"
+        ).fetchone():
+            raise ValueError("Not a zlib3 database (missing books table)")
+        with db:
+            return _populate_isbn_index(db)
+
+
+def _isbn_index_ready(db):
+    """Report whether the ISBN lookup table exists and contains rows."""
+    if not db.execute(
+        "select 1 from sqlite_master where type='table' and name='isbns'"
+    ).fetchone():
+        return False
+    return db.execute("select 1 from isbns limit 1").fetchone() is not None
+
+
 def search(q="", title="", author="", offset=0, limit=40):
-    """Fielded search, or lookup by reported hash, source ID or AA record ID."""
+    """Fielded search, or lookup by reported hash, source ID, AA record ID or ISBN."""
     query = q.strip()
     conditions = []
     params = []
+    isbn_query = ()
     if re.fullmatch("[0-9a-fA-F]{32}", query):
         conditions.append("md5_reported=?")
         params.append(query.lower())
@@ -200,14 +297,29 @@ def search(q="", title="", author="", offset=0, limit=40):
         conditions.append("aacid=?")
         params.append(query)
         query = ""
+    elif forms := isbn_forms(query):
+        isbn_query = forms
+        query = ""
     expression = match_expression(query, title, author)
     if expression:
         conditions.append("rowid in (select rowid from terms where terms match ?)")
         params.append(expression)
-    if not conditions:
+    if not conditions and not isbn_query:
         return []
     with closing(sqlite3.connect(DB.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        if isbn_query:
+            if _isbn_index_ready(db):
+                placeholders = ",".join("?" * len(isbn_query))
+                conditions.append(
+                    "zlibrary_id in (select zlibrary_id from isbns "
+                    f"where isbn in ({placeholders}))"
+                )
+            else:
+                # Databases built before the isbns lookup table existed (or a
+                # schema-only fixture) still work via the JSON scan.
+                conditions.append(_isbn_condition(isbn_query))
+            params.extend(isbn_query)
         mapping = DB.with_name("zlib3_files.db")
         linked = mapping.is_file()
         if linked:
@@ -240,11 +352,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="command", required=True)
     actions.add_parser("build")
+    index = actions.add_parser(
+        "isbn-index", help="create/rebuild the ISBN lookup table in an existing database"
+    )
+    index.add_argument(
+        "--db", type=Path, default=None, help="zlib3 database (default: zlib3.db)"
+    )
     mapping = actions.add_parser("map")
     mapping.add_argument("source", type=Path, help="AA zlib3_files MariaDB .dat.gz")
     mapping.add_argument("inventory", type=Path, help="torrents.json")
     args = parser.parse_args()
     if args.command == "build":
         build()
+    elif args.command == "isbn-index":
+        try:
+            count = build_isbn_index(args.db)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise SystemExit(f"Could not build ISBN index: {exc}") from exc
+        print("Indexed", count, "ISBN rows")
     else:
         map_files(args.source, args.inventory)
